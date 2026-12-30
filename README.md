@@ -42,7 +42,7 @@ Wattbox can't update the station's firmware. Use MyEnergy for that.
 
 ## Security
 
-The station has no Bluetooth password. Anyone in range can control it, and can read the WiFi password saved on it. Wattbox doesn't use WiFi. If a network is saved on the station, Settings shows **Forget WiFi network**, which removes it and turns the station's WiFi off.
+The station has no Bluetooth password. Anyone in range can control it.
 
 ## Build
 
