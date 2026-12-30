@@ -19,19 +19,12 @@ final class Protocol {
 
     static final int CMD_MODEL = 0x0A, CMD_VERSIONS = 0x0C;
     static final int CMD_SWITCHES = 0x50, CMD_SYSTEM = 0x51, CMD_BATTERY = 0x53;
-    static final int SET_SWITCH = 0x60, SET_TIMER = 0x61, SET_POWER = 0x62, SET_LEVEL = 0x63;
+    static final int SET_SWITCH = 0x60, SET_POWER = 0x62;
 
     // SET_SWITCH ids
-    static final int AC = 0xA0, DC = 0xA1, USB = 0xA2, CONSTANT_POWER = 0xA3, SILENT = 0xA4, KEY_SOUND = 0xA5, WIFI = 0xA6;
-    // SET_TIMER ids. Screen is in seconds, every other timer in minutes; 0 means never.
-    static final int TIMER_STANDBY = 0xA0, TIMER_SCREEN = 0xA1, TIMER_DC = 0xA2, TIMER_AC = 0xA3, TIMER_USB = 0xA4;
+    static final int AC = 0xA0, USB = 0xA2, WIFI = 0xA6;
     // SET_POWER id
     static final int CHARGE_WATTS = 0xA2;
-    // SET_LEVEL ids
-    static final int LIGHT = 0xA0, BACKLIGHT = 0xA1;
-
-    static final int LIGHT_OFF = 0, LIGHT_LOW = 0x28, LIGHT_HIGH = 0x64, LIGHT_SOS = 0xFF;
-
     static byte[] request(int cmd, byte... payload) {
         byte[] f = new byte[7 + payload.length + 2];
         f[0] = 0x4D; f[1] = 0x4D; f[2] = 0x00; f[3] = 0x10; f[4] = (byte) cmd;

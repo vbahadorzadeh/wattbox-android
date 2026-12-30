@@ -10,15 +10,14 @@ final class Station {
 
     boolean hasSwitches, hasSystem, hasBattery;
 
-    boolean ac, dc, usb, acCharging, dcCharging, constantPower, silent, keySound, wifi;
+    boolean ac, usb, wifi;
     int soc;
     double temperature = Double.NaN;
 
     int inWatts, acInWatts, dcInWatts;
-    int outWatts, acOutWatts, dcOutWatts, carWatts, wirelessWatts, usbAWatts, usbCWatts;
+    int outWatts, acOutWatts, usbAWatts, usbCWatts;
     int minutesLeft;
-    int standbyMin, screenSec, dcOffMin, acOffMin, usbOffMin;
-    int light, backlight, chargeWatts;
+    int chargeWatts;
     boolean hasLevels;
 
     String model = "", serial = "";
@@ -32,11 +31,21 @@ final class Station {
         if (!hasBattery || Math.abs(net) < 5) return 0;
         double wh = CAPACITY_WH * (net > 0 ? 100 - soc : soc) / 100.0;
         int minutes = (int) Math.round(wh / Math.abs(net) * 60);
-        return minutes < 60 ? minutes : Math.round(minutes / 10f) * 10;
+        int step = minutes < 60 ? 1 : minutes < 1440 ? 10 : 60;
+        return Math.round(minutes / (float) step) * step;
     }
 
-    /** Watts drawn from one switched output. */
-    int load(int id) { return id == Protocol.AC ? acOutWatts : id == Protocol.DC ? dcOutWatts : usbAWatts + usbCWatts; }
+    /**
+     * Watts drawn from one switched output. This model leaves USB-C out of its report, and AC and USB are its only
+     * outputs, so whatever AC doesn't account for is USB.
+     */
+    int load(int id) {
+        if (id == Protocol.AC) return acOutWatts;
+        return Math.max(usbAWatts + usbCWatts, usb ? outWatts - acOutWatts : 0);
+    }
+
+    /** Whether something is drawing power from an output. An empty socket reads up to 2 W. */
+    boolean inUse(int id) { return load(id) > 2; }
 
     void apply(Protocol.Frame f) {
         if (f.text != null) { applyText(f.text); return; }
@@ -53,9 +62,7 @@ final class Station {
     private void switches(byte[] p) {
         if (p.length < 2) return;
         int bits = Protocol.u16(p, p.length - 2);
-        ac = bit(bits, 1); dc = bit(bits, 2); usb = bit(bits, 3);
-        acCharging = bit(bits, 4); dcCharging = bit(bits, 5); constantPower = bit(bits, 6);
-        silent = bit(bits, 8); keySound = bit(bits, 9); wifi = bit(bits, 10);
+        ac = bit(bits, 1); usb = bit(bits, 3); wifi = bit(bits, 10);
         hasSwitches = true;
     }
 
@@ -66,22 +73,17 @@ final class Station {
         byte[] w = m.get(0xAA);
         if (w != null && w.length >= 22) {
             inWatts = Protocol.u16(w, 0); acInWatts = Protocol.u16(w, 2); dcInWatts = Protocol.u16(w, 4);
-            outWatts = Protocol.u16(w, 8); acOutWatts = Protocol.u16(w, 10); dcOutWatts = Protocol.u16(w, 12);
-            carWatts = Protocol.u16(w, 14); wirelessWatts = Protocol.u16(w, 18); usbAWatts = Protocol.u16(w, 20);
+            outWatts = Protocol.u16(w, 8); acOutWatts = Protocol.u16(w, 10); usbAWatts = Protocol.u16(w, 20);
             int c = 0;
             for (int i = 24; i + 1 < w.length; i += 2) c += Protocol.u16(w, i);
             usbCWatts = c;
             hasSystem = true;
         }
         byte[] t = m.get(0xAB);
-        if (t != null && t.length >= 16) {
-            minutesLeft = Protocol.u16(t, 0);
-            standbyMin = Protocol.u16(t, 6); screenSec = Protocol.u16(t, 8);
-            dcOffMin = Protocol.u16(t, 10); acOffMin = Protocol.u16(t, 12); usbOffMin = Protocol.u16(t, 14);
-        }
+        if (t != null) minutesLeft = Protocol.u16(t, 0);
         byte[] l = m.get(0xBA);
         if (l != null && l.length >= 5) {
-            light = Protocol.u8(l, 1); backlight = Protocol.u8(l, 2); chargeWatts = Protocol.u16(l, 3);
+            chargeWatts = Protocol.u16(l, 3);
             hasLevels = true;
         }
     }
@@ -134,6 +136,6 @@ final class Station {
         if (b == null) return "";
         StringBuilder s = new StringBuilder();
         for (byte x : b) s.append(s.length() > 0 ? "." : "").append(x & 0xFF);
-        return s.toString();
+        return s.toString().replaceAll("[0.]", "").isEmpty() ? "" : s.toString(); // all zeros means not reported
     }
 }

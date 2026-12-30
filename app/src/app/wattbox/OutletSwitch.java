@@ -57,8 +57,6 @@ final class OutletSwitch extends View {
         r.set(0, 0, w, h);
         c.drawRoundRect(r, rad, rad, p);
         int fg = x.getColor(on ? R.color.onAccent : R.color.ink);
-        p.setColor(fg);
-        p.setAlpha(isEnabled() ? 255 : 110);
         float ring = Ui.dp(x, 21), cx = w - pad - ring, cy = pad + ring;
         p.setColor(x.getColor(on ? R.color.onAccent : R.color.well));
         c.drawCircle(cx, cy, ring, p);

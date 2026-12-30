@@ -55,6 +55,20 @@ final class StationView extends View {
         invalidate();
     }
 
+    /** The station on its own, for the home screen widget. soc -1 leaves it empty. */
+    static Bitmap picture(Context c, int soc) {
+        StationView v = new StationView(c);
+        v.soc = soc;
+        v.level = Math.max(0, soc) / 100f;
+        float scale = Math.min(v.d, 2.5f), height = BODY_H + 9;
+        Bitmap b = Bitmap.createBitmap(Math.round(BODY_W * scale), Math.round(height * scale), Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(b);
+        canvas.scale(scale, scale);
+        canvas.translate(0, 9 - BODY_TOP);
+        v.body(canvas, BODY_W / 2);
+        return b;
+    }
+
     private void move() {
         boolean run = (in > 0 || out > 0) && isShown() && ValueAnimator.areAnimatorsEnabled();
         if (run == (motion != null)) return;

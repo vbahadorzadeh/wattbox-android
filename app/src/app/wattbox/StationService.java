@@ -26,9 +26,19 @@ public class StationService extends Service implements BleClient.Listener {
     static boolean wanted(Context c) { return prefs(c).getBoolean("stay", true); }
 
     static boolean allowed(Context c) {
-        return Build.VERSION.SDK_INT < 31 || c.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-                && c.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED;
+        for (String p : required()) if (c.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
+        return true;
     }
+
+    static String[] required() {
+        return Build.VERSION.SDK_INT >= 31
+                ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}
+                : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+    }
+
+    /** Remembers that the user disconnected, so a widget refresh doesn't connect again. */
+    static void setPaused(Context c, boolean paused) { prefs(c).edit().putBoolean("paused", paused).apply(); }
+    static boolean paused(Context c) { return prefs(c).getBoolean("paused", false); }
 
     static void startIfWanted(Context c) {
         if (!wanted(c) || !allowed(c)) return;
@@ -48,10 +58,12 @@ public class StationService extends Service implements BleClient.Listener {
     }
 
     @Override public int onStartCommand(Intent i, int flags, int startId) {
+        if (!allowed(this)) { stopSelf(); return START_NOT_STICKY; } // Android restarts the service after access is taken away
         Notification n = build();
         if (Build.VERSION.SDK_INT >= 29) startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         else startForeground(ID, n);
         String a = i == null ? null : i.getAction();
+        setPaused(this, STOP.equals(a));
         if (STOP.equals(a)) {
             ble.stop();
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -66,32 +78,32 @@ public class StationService extends Service implements BleClient.Listener {
     @Override public void onDestroy() {
         ble.removeListener(this);
         main.removeCallbacksAndMessages(null);
+        getSystemService(NotificationManager.class).cancel(ID); // an update may have slipped in while stopping
         super.onDestroy();
     }
 
     @Override public void onChanged() {
-        if (key().equals(shown)) return;
+        if (key(ble).equals(shown)) return;
         long wait = shownAt + MIN_GAP - SystemClock.elapsedRealtime();
         main.removeCallbacks(update);
         main.postDelayed(update, Math.max(0, wait));
     }
 
     private final Runnable update = () -> {
-        if (!key().equals(shown)) getSystemService(NotificationManager.class).notify(ID, build());
+        if (!key(ble).equals(shown)) getSystemService(NotificationManager.class).notify(ID, build());
     };
 
     /** Everything visible in the notification, so it is only redrawn when something changed. */
-    private String key() {
+    static String key(BleClient ble) {
         Station s = ble.station;
-        return ble.state + "|" + s.hasSwitches + s.hasBattery + s.soc + "|" + s.inWatts + "|" + s.outWatts + "|" + s.minutesLeft
-                + "|" + on(Protocol.AC) + on(Protocol.USB) + load(Protocol.AC) + "|" + load(Protocol.USB);
+        return ble.state + "|" + s.hasSwitches + s.hasBattery + s.hasSystem + s.soc + "|" + s.inWatts + "|" + s.outWatts + "|" + s.minutesLeft
+                + "|" + on(ble, Protocol.AC) + on(ble, Protocol.USB) + ble.station.load(Protocol.AC) + "|" + ble.station.load(Protocol.USB);
     }
 
-    private boolean on(int id) { return ble.shown(Protocol.SET_SWITCH, id) == 1; }
-    private int load(int id) { return ble.station.load(id); }
+    private static boolean on(BleClient ble, int id) { return ble.shown(Protocol.SET_SWITCH, id) == 1; }
 
     private Notification build() {
-        shown = key();
+        shown = key(ble);
         shownAt = SystemClock.elapsedRealtime();
         Station s = ble.station;
         boolean live = ble.state == BleClient.State.READY && s.hasBattery;
@@ -105,8 +117,8 @@ public class StationService extends Service implements BleClient.Listener {
         }
         big.setProgressBar(R.id.level, 100, live ? s.soc : 0, false);
         big.setViewVisibility(R.id.outlets, live && s.hasSwitches ? android.view.View.VISIBLE : android.view.View.GONE);
-        outlet(big, R.id.ac, "AC", Protocol.AC);
-        outlet(big, R.id.usb, "USB", Protocol.USB);
+        outlet(this, big, R.id.ac, "AC", Protocol.AC);
+        outlet(this, big, R.id.usb, "USB", Protocol.USB);
 
         PendingIntent stop = PendingIntent.getForegroundService(this, 100,
                 new Intent(this, StationService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
@@ -124,17 +136,22 @@ public class StationService extends Service implements BleClient.Listener {
                 .build();
     }
 
-    private void outlet(RemoteViews v, int view, String name, int id) {
-        boolean on = on(id);
-        v.setTextViewText(view, on ? name + "  " + load(id) + " W" : name + " off");
+    /** Fills in one outlet button, for the notification and the widget. */
+    static void outlet(Context c, RemoteViews v, int view, String name, int id) {
+        BleClient ble = BleClient.get(c);
+        boolean on = on(ble, id);
+        int load = ble.station.load(id);
+        v.setTextViewText(view, on ? name + "  " + load + " W" : name + " off");
         v.setInt(view, "setBackgroundResource", on ? R.drawable.outlet_on : R.drawable.outlet_off);
-        v.setTextColor(view, getColor(on ? R.color.onAccent : R.color.ink));
+        int text = on ? R.color.onAccent : R.color.ink;
+        if (Build.VERSION.SDK_INT >= 31) v.setColor(view, "setTextColor", text); // follows the theme by itself
+        else v.setTextColor(view, c.getColor(text));
         v.setContentDescription(view, "Turn " + name + (on ? " off" : " on"));
         PendingIntent p;
-        if (on && load(id) > 0) // cutting power to something in use is confirmed in the app
-            p = PendingIntent.getActivity(this, id, new Intent(this, MainActivity.class).putExtra(MainActivity.CONFIRM_OFF, id),
+        if (on && ble.station.inUse(id)) // cutting power to something in use is confirmed in the app
+            p = PendingIntent.getActivity(c, id, new Intent(c, MainActivity.class).putExtra(MainActivity.CONFIRM_OFF, id),
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        else p = PendingIntent.getForegroundService(this, id, new Intent(this, StationService.class).setAction(SWITCH)
+        else p = PendingIntent.getForegroundService(c, id, new Intent(c, StationService.class).setAction(SWITCH)
                     .putExtra("id", id).putExtra("on", !on), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         v.setOnClickPendingIntent(view, p);
     }

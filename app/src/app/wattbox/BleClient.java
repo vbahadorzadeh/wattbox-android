@@ -24,11 +24,15 @@ final class BleClient {
     private static BleClient instance;
     /** One client per process, shared by the screen and the background service. */
     static BleClient get(Context c) {
-        if (instance == null) instance = new BleClient(c);
+        if (instance == null) {
+            instance = new BleClient(c);
+            instance.addListener(new StationWidget.Updater(instance.ctx));
+        }
         return instance;
     }
 
     private static final String TAG = "Wattbox";
+    private static final UUID CONTROL = UUID.fromString("0000abf1-0000-1000-8000-00805f9b34fb");
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final long SCAN_MS = 15000, CONNECT_MS = 20000, WRITE_MS = 4000, CONFIRM_MS = 5000, STALE_MS = 20000;
 
@@ -38,14 +42,14 @@ final class BleClient {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Deque<byte[]> writes = new ArrayDeque<>();
     private final Deque<String> log = new ArrayDeque<>();
-    private final Map<Integer, Integer> pending = new HashMap<>();
+    private final Map<Integer, Integer> pending = new HashMap<>(), latest = new HashMap<>();
     private final Protocol.Decoder decoder = new Protocol.Decoder();
 
     private final Set<Listener> listeners = new LinkedHashSet<>();
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic channel;
-    private boolean writing, scanning, running, discovering;
-    private int misses, writeTries;
+    private boolean writing, scanning, running, discovering, searching;
+    private int misses, writeTries, commands;
     private long lastData;
 
     State state = State.IDLE;
@@ -67,6 +71,7 @@ final class BleClient {
         running = true;
         misses = 0;
         find();
+        searching = false;
         main.removeCallbacks(watchdog);
         main.postDelayed(watchdog, 5000);
     }
@@ -81,10 +86,10 @@ final class BleClient {
         set(State.IDLE);
     }
 
-    /** Drops the remembered station and looks for any station nearby. */
+    /** Looks for any station nearby. The remembered one is kept until another has connected. */
     void searchAgain() {
-        prefs.edit().remove("address").apply();
         stop();
+        searching = true;
         start();
     }
 
@@ -93,7 +98,7 @@ final class BleClient {
             int now = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
             if (now != BluetoothAdapter.STATE_ON && now != BluetoothAdapter.STATE_OFF) return;
             main.removeCallbacks(retry);
-            scanning = false;
+            stopScan();
             closeGatt();
             misses = 0;
             find();
@@ -124,7 +129,7 @@ final class BleClient {
             if (isStation(d.getName())) { connect(d, false); return; }
         String saved = prefs.getString("address", null);
         // After two quick failures, let Android wait in the background and connect once the station is back.
-        if (saved != null) { connect(adapter.getRemoteDevice(saved), misses >= 2); return; }
+        if (saved != null && !searching) { connect(adapter.getRemoteDevice(saved), misses >= 2); return; }
         scan(adapter);
     }
 
@@ -137,7 +142,13 @@ final class BleClient {
         main.postDelayed(scanTimeout, SCAN_MS);
     }
 
-    private final Runnable scanTimeout = () -> { stopScan(); set(State.NOT_FOUND); };
+    private final Runnable scanTimeout = this::notFound;
+
+    private void notFound() {
+        stopScan();
+        set(State.NOT_FOUND);
+        if (prefs.contains("address")) { misses = 2; find(); } // back to waiting for the known station
+    }
 
     private void stopScan() {
         main.removeCallbacks(scanTimeout);
@@ -154,7 +165,7 @@ final class BleClient {
             stopScan();
             connect(r.getDevice(), false);
         }
-        @Override public void onScanFailed(int code) { note("scan failed " + code); stopScan(); set(State.NOT_FOUND); }
+        @Override public void onScanFailed(int code) { note("scan failed " + code); main.post(scanTimeout); }
     };
 
     private void connect(BluetoothDevice d, boolean wait) {
@@ -165,7 +176,7 @@ final class BleClient {
         set(wait ? State.WAITING : State.CONNECTING);
         note(wait ? "waiting for the station" : "connecting");
         gatt = d.connectGatt(ctx, wait, callback, BluetoothDevice.TRANSPORT_LE);
-        if (!wait) main.postDelayed(connectTimeout, CONNECT_MS);
+        if (!wait || gatt == null) main.postDelayed(connectTimeout, CONNECT_MS);
     }
 
     private final Runnable connectTimeout = () -> lost("connection timed out");
@@ -187,7 +198,7 @@ final class BleClient {
         main.removeCallbacks(connectTimeout);
         main.removeCallbacks(writeTimeout);
         writes.clear(); pending.clear(); decoder.reset();
-        writing = false; discovering = false; channel = null;
+        writing = false; discovering = false; channel = null; writeTries = 0;
         if (gatt != null) { gatt.disconnect(); gatt.close(); gatt = null; }
     }
 
@@ -214,7 +225,7 @@ final class BleClient {
                 BluetoothGattCharacteristic found = null;
                 for (BluetoothGattService s : g.getServices()) for (BluetoothGattCharacteristic c : s.getCharacteristics()) {
                     note("service " + s.getUuid() + " characteristic " + c.getUuid() + " properties " + c.getProperties());
-                    if ((c.getProperties() & need) == need) found = c;
+                    if ((c.getProperties() & need) == need && (found == null || c.getUuid().equals(CONTROL))) found = c;
                 }
                 if (found == null) { lost("control channel not found"); return; }
                 channel = found;
@@ -255,8 +266,8 @@ final class BleClient {
     private void received(byte[] v) {
         List<Protocol.Frame> frames = decoder.feed(v);
         for (Protocol.Frame f : frames) {
-            // WiFi replies carry the saved password, so they never reach the log.
-            note("< " + (f.text == null ? String.format("%02X ", f.cmd) + Protocol.hex(f.payload)
+            // The log can be copied and shared, so the serial number and the saved WiFi password stay out of it.
+            note("< " + (f.cmd == Protocol.CMD_VERSIONS ? "0C (versions and serial hidden)" : f.text == null ? String.format("%02X ", f.cmd) + Protocol.hex(f.payload)
                     : f.text.contains("|WIFI|") ? "(WiFi reply hidden)" : f.text));
             lastData = SystemClock.elapsedRealtime();
             station.apply(f);
@@ -267,7 +278,7 @@ final class BleClient {
 
     // ---- Writing
 
-    private void send(byte[] data) { writes.add(data); pump(); }
+    private void send(byte[] data) { if (state != State.READY) return; writes.add(data); pump(); }
 
     private void pump() {
         if (writing || writes.isEmpty() || gatt == null || channel == null) return;
@@ -299,17 +310,16 @@ final class BleClient {
     private static int key(int cmd, int id) { return cmd << 8 | id; }
 
     void setSwitch(int id, boolean on) { command(Protocol.SET_SWITCH, id, on ? 1 : 0, false); }
-    void setTimer(int id, int value) { command(Protocol.SET_TIMER, id, value, true); }
-    void setLevel(int id, int value) { command(Protocol.SET_LEVEL, id, value, false); }
     void setChargeWatts(int w) { command(Protocol.SET_POWER, Protocol.CHARGE_WATTS, w, true); }
 
     private void command(int cmd, int id, int value, boolean word) {
         if (state != State.READY) return;
-        int k = key(cmd, id);
+        int k = key(cmd, id), number = ++commands;
         pending.put(k, value);
+        latest.put(k, number);
         send(word ? Protocol.setWord(cmd, id, value) : Protocol.setByte(cmd, id, value));
         main.postDelayed(() -> {
-            if (pending.containsKey(k) && pending.get(k) == value) {
+            if (latest.get(k) == number && pending.containsKey(k)) {
                 pending.remove(k);
                 for (Listener l : new ArrayList<>(listeners)) l.onNotice("The power station didn't confirm that change");
                 changed();
@@ -332,36 +342,17 @@ final class BleClient {
         Station s = station;
         if (cmd == Protocol.SET_SWITCH) switch (id) {
             case Protocol.AC: return s.ac ? 1 : 0;
-            case Protocol.DC: return s.dc ? 1 : 0;
             case Protocol.USB: return s.usb ? 1 : 0;
-            case Protocol.CONSTANT_POWER: return s.constantPower ? 1 : 0;
-            case Protocol.SILENT: return s.silent ? 1 : 0;
-            case Protocol.KEY_SOUND: return s.keySound ? 1 : 0;
             case Protocol.WIFI: return s.wifi ? 1 : 0;
         }
-        if (cmd == Protocol.SET_TIMER) switch (id) {
-            case Protocol.TIMER_STANDBY: return s.standbyMin;
-            case Protocol.TIMER_SCREEN: return s.screenSec;
-            case Protocol.TIMER_DC: return s.dcOffMin;
-            case Protocol.TIMER_AC: return s.acOffMin;
-            case Protocol.TIMER_USB: return s.usbOffMin;
-        }
-        if (cmd == Protocol.SET_LEVEL) return id == Protocol.LIGHT ? s.light : s.backlight;
         return s.chargeWatts;
     }
 
-    /** Saves the network, then restarts the WiFi radio one confirmed step at a time. */
-    void joinWifi(String name, String password) {
-        send(Protocol.text("YICHU|WIFI|" + name + "|" + password + "\r\n"));
-        main.postDelayed(() -> setSwitch(Protocol.WIFI, false), 1500);
-        main.postDelayed(() -> setSwitch(Protocol.WIFI, true), 4000);
-        main.postDelayed(() -> send(Protocol.text("YICHU|WIFI_RESET")), 6000);
-        main.postDelayed(() -> send(Protocol.text("YICHU|WIFI|?\r\n")), 10000);
-    }
-
+    /** Clears the saved network and password, then turns the station's WiFi off. */
     void forgetWifi() {
         send(Protocol.text("YICHU|WIFI_CTL|CLEAN"));
-        main.postDelayed(() -> send(Protocol.text("YICHU|WIFI|?\r\n")), 1500);
+        main.postDelayed(() -> setSwitch(Protocol.WIFI, false), 1500);
+        main.postDelayed(() -> send(Protocol.text("YICHU|WIFI|?\r\n")), 3000);
     }
 
     // ---- Reporting

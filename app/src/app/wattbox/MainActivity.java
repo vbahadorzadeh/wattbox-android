@@ -3,6 +3,7 @@ package app.wattbox;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.appwidget.AppWidgetManager;
 import android.bluetooth.BluetoothAdapter;
 import android.content.*;
 import android.content.pm.PackageManager;
@@ -10,7 +11,6 @@ import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
-import android.text.InputType;
 import android.view.*;
 import android.widget.*;
 import java.util.*;
@@ -18,8 +18,6 @@ import java.util.*;
 public class MainActivity extends Activity implements BleClient.Listener {
     static final String CONFIRM_OFF = "confirm_off";
     private static final int DEFAULT_MAX_CHARGE = 350, MIN_CHARGE = 50; // 350 W is the original app's limit for this model
-
-    private static final int[] OFF_MINUTES = {5, 10, 20, 30, 60, 120, 300, 600, 1200, 1440, 2880, 7200, 14400, 0};
 
     private BleClient ble;
     private final Handler clock = new Handler(Looper.getMainLooper());
@@ -36,8 +34,6 @@ public class MainActivity extends Activity implements BleClient.Listener {
     private OutletSwitch ac, usb;
     private SeekBar charge;
     private boolean dragging;
-    private final Map<Integer, Ui.ValueRow> timers = new LinkedHashMap<>();
-    private final Map<Integer, Switch> toggles = new LinkedHashMap<>();
     private Ui.ValueRow wifiRow, temperature, model, serial, firmware;
 
     @Override protected void onCreate(Bundle b) {
@@ -68,11 +64,12 @@ public class MainActivity extends Activity implements BleClient.Listener {
         super.onStop();
         ble.removeListener(this);
         clock.removeCallbacksAndMessages(null);
-        if (!StationService.wanted(this)) ble.stop();
+        if (!StationService.wanted(this) && !isChangingConfigurations()) disconnect();
     }
 
     private void connect() {
         if (!hasPermission()) { render(); return; }
+        StationService.setPaused(this, false);
         ble.start();
         StationService.startIfWanted(this);
         if (StationService.wanted(this) && !canNotify() && !StationService.prefs(this).getBoolean("asked", false)) {
@@ -88,6 +85,7 @@ public class MainActivity extends Activity implements BleClient.Listener {
     }
 
     private void disconnect() {
+        StationService.setPaused(this, true);
         stopService(new Intent(this, StationService.class));
         ble.stop();
     }
@@ -99,27 +97,19 @@ public class MainActivity extends Activity implements BleClient.Listener {
     // ---- Permission
 
     /** Bluetooth is required; notifications are asked for at the same time but the app works without them. */
-    private static String[] required() {
-        return Build.VERSION.SDK_INT >= 31
-                ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}
-                : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
-    }
-
     private void askPermissions() {
-        List<String> all = new ArrayList<>(Arrays.asList(required()));
+        List<String> all = new ArrayList<>(Arrays.asList(StationService.required()));
         if (Build.VERSION.SDK_INT >= 33) all.add(Manifest.permission.POST_NOTIFICATIONS);
         requestPermissions(all.toArray(new String[0]), 1);
     }
 
-    private boolean hasPermission() {
-        for (String p : required()) if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
-        return true;
-    }
+    private boolean hasPermission() { return StationService.allowed(this); }
 
     @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
         if (code == 2) { StationService.startIfWanted(this); render(); return; }
         if (hasPermission()) { connect(); return; }
-        for (String x : required()) if (!shouldShowRequestPermissionRationale(x)) {
+        if (r.length == 0) return; // the request was interrupted, not refused
+        for (String x : StationService.required()) if (!shouldShowRequestPermissionRationale(x)) {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
             return;
         }
@@ -230,6 +220,10 @@ public class MainActivity extends Activity implements BleClient.Listener {
         g.addView(about);
         g.addView(notices = new Ui.ValueRow(this, "Status notification", this::allowNotifications));
         g.addView(background = new Ui.ValueRow(this, "Battery saver", this::allowBackground));
+        AppWidgetManager widgets = getSystemService(AppWidgetManager.class);
+        if (widgets != null && widgets.isRequestPinAppWidgetSupported())
+            g.addView(new Ui.ValueRow(this, "Add home screen widget", () -> widgets.requestPinAppWidget(
+                    new ComponentName(this, StationWidget.class), null, null)));
         link = Ui.button(this, "", () -> { if (ble.state == BleClient.State.IDLE) connect(); else disconnect(); });
         link.setBackground(Ui.box(this, R.color.well, 14));
         link.setTextColor(getColor(R.color.ink));
@@ -245,19 +239,7 @@ public class MainActivity extends Activity implements BleClient.Listener {
         chargeValue = Ui.text(this, "", 16, R.color.muted);
         g.addView(labelled("Maximum charging power", chargeValue), Ui.wide(this, 14));
         g.addView(charge = slider(MIN_CHARGE, DEFAULT_MAX_CHARGE, 10, chargeValue, " W", v -> ble.setChargeWatts(v)));
-
-        g = group(c, "Extra settings");
-        TextView note = Ui.text(this, "The original app hides these for this model. The station accepts them, but some may do nothing.", 14, R.color.muted);
-        note.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
-        g.addView(note);
-        g.addView(timer("AC off after", Protocol.TIMER_AC, OFF_MINUTES));
-        g.addView(timer("USB off after", Protocol.TIMER_USB, OFF_MINUTES));
-        g.addView(timer("Station off after", Protocol.TIMER_STANDBY, OFF_MINUTES));
-        g.addView(toggle("Silent mode", Protocol.SILENT));
-        g.addView(toggle("Button sounds", Protocol.KEY_SOUND));
-        g.addView(toggle("AC constant power", Protocol.CONSTANT_POWER));
-        g.addView(toggle("WiFi", Protocol.WIFI));
-        g.addView(wifiRow = new Ui.ValueRow(this, "WiFi network", this::editWifi));
+        charge.setContentDescription("Maximum charging power");
 
         g = group(c, "About");
         g.addView(temperature = new Ui.ValueRow(this, "Battery temperature", null));
@@ -266,6 +248,7 @@ public class MainActivity extends Activity implements BleClient.Listener {
         serial.value.setTextSize(14);
         g.addView(firmware = new Ui.ValueRow(this, "Firmware", this::showFirmware));
         g = group(l, "Troubleshooting");
+        g.addView(wifiRow = new Ui.ValueRow(this, "Forget WiFi network", this::forgetWifi));
         g.addView(new Ui.ValueRow(this, "Connection log", this::showLog));
         return l;
     }
@@ -310,7 +293,7 @@ public class MainActivity extends Activity implements BleClient.Listener {
     private void turnOff(int id) {
         int load = ble.station.load(id);
         String name = id == Protocol.AC ? "AC" : "USB";
-        if (load == 0) { ble.setSwitch(id, false); return; }
+        if (!ble.station.inUse(id)) { ble.setSwitch(id, false); return; }
         new AlertDialog.Builder(this).setTitle("Turn off " + name + "?")
                 .setMessage("Something is using " + load + " W from this output and will lose power.")
                 .setPositiveButton("Turn off", (d, w) -> ble.setSwitch(id, false))
@@ -337,68 +320,18 @@ public class MainActivity extends Activity implements BleClient.Listener {
         return s;
     }
 
-    private View toggle(String name, int id) {
-        Switch s = new Switch(this);
-        style(s, name);
-        s.setOnClickListener(v -> ble.setSwitch(id, s.isChecked()));
-        toggles.put(id, s);
-        return s;
-    }
-
     private void style(Switch s, String name) {
         s.setText(name); s.setTextSize(16); s.setTextColor(getColor(R.color.ink));
         s.setMinHeight(Ui.dp(this, 54));
     }
 
-    private View timer(String name, int id, int[] choices) {
-        Ui.ValueRow r = new Ui.ValueRow(this, name, () -> {
-            String[] labels = new String[choices.length];
-            int now = ble.shown(Protocol.SET_TIMER, id), at = -1;
-            for (int i = 0; i < choices.length; i++) {
-                labels[i] = duration(choices[i]);
-                if (choices[i] == now) at = i;
-            }
-            new AlertDialog.Builder(this).setTitle(name)
-                    .setSingleChoiceItems(labels, at, (d, i) -> { ble.setTimer(id, choices[i]); d.dismiss(); })
-                    .setNegativeButton("Cancel", null).show();
-        });
-        timers.put(id, r);
-        return r;
-    }
-
-    private static String duration(int v) {
-        if (v == 0) return "Never";
-        if (v % 1440 == 0) return v / 1440 + (v == 1440 ? " day" : " days");
-        return Status.hoursMinutes(v);
-    }
-
     // ---- Dialogs
 
-    private void editWifi() {
-        LinearLayout l = Ui.column(this);
-        int p = Ui.dp(this, 22);
-        l.setPadding(p, Ui.dp(this, 8), p, 0);
-        TextView about = Ui.text(this, "WiFi links the station to Growatt's cloud. This app doesn't need it. Use a 2.4 GHz network.", 15, R.color.muted);
-        EditText name = new EditText(this), pass = new EditText(this);
-        name.setHint("Network name"); name.setSingleLine();
-        if (ble.station.wifiName != null) name.setText(ble.station.wifiName);
-        pass.setHint("Password"); pass.setSingleLine();
-        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        l.addView(about); l.addView(name, Ui.wide(this, 8)); l.addView(pass, Ui.wide(this, 4));
-        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("WiFi network").setView(l)
-                .setPositiveButton("Save network", null).setNegativeButton("Cancel", null);
-        if (ble.station.wifiName != null && !ble.station.wifiName.isEmpty())
-            b.setNeutralButton("Forget network", (d, w) -> ble.forgetWifi());
-        AlertDialog d = b.show();
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String n = name.getText().toString(), s = pass.getText().toString();
-            if (n.isEmpty()) { name.setError("Enter the network name"); return; }
-            if (n.contains("|")) { name.setError("The station can't use names containing |"); return; }
-            if (s.contains("|")) { pass.setError("The station can't use passwords containing |"); return; }
-            ble.joinWifi(n, s);
-            onNotice("Network sent. The station is restarting its WiFi.");
-            d.dismiss();
-        });
+    private void forgetWifi() {
+        new AlertDialog.Builder(this).setTitle("Forget WiFi network?").setMessage(
+                "Wattbox doesn't use the station's WiFi, and anyone in Bluetooth range can read the password saved on it. "
+                + "This removes the network from the station and turns its WiFi off. MyEnergy will then only reach it over Bluetooth.")
+                .setPositiveButton("Forget network", (d, w) -> ble.forgetWifi()).setNegativeButton("Cancel", null).show();
     }
 
     private void showFirmware() {
@@ -456,6 +389,7 @@ public class MainActivity extends Activity implements BleClient.Listener {
         background.value.setText(getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName())
                 ? "Not restricted" : "May interrupt, tap to fix");
         if (!ready) {
+            wifiRow.setVisibility(View.GONE);
             if (!hasPermission())
                 showEmpty("Allow Bluetooth access", "The app talks to your power station over Bluetooth. It has no internet access.",
                         "Allow Bluetooth", this::askPermissions);
@@ -486,15 +420,9 @@ public class MainActivity extends Activity implements BleClient.Listener {
             charge.setMax(Math.max(DEFAULT_MAX_CHARGE, s.chargeWatts));
             charge.setProgress(w); chargeValue.setText(w + " W");
         }
-        for (Map.Entry<Integer, Ui.ValueRow> e : timers.entrySet()) {
-            e.getValue().value.setText(s.hasSystem ? duration(ble.shown(Protocol.SET_TIMER, e.getKey())) : "–");
-            e.getValue().setEnabled(s.hasSystem);
-        }
-        for (Map.Entry<Integer, Switch> e : toggles.entrySet()) {
-            e.getValue().setEnabled(s.hasSwitches && !ble.isPending(Protocol.SET_SWITCH, e.getKey()));
-            e.getValue().setChecked(ble.shown(Protocol.SET_SWITCH, e.getKey()) == 1);
-        }
-        wifiRow.value.setText(s.wifiName == null ? "–" : s.wifiName.isEmpty() ? "Not set" : s.wifiName);
+        boolean savedWifi = s.wifiName != null && !s.wifiName.isEmpty();
+        wifiRow.setVisibility(savedWifi || s.wifi ? View.VISIBLE : View.GONE);
+        wifiRow.value.setText(savedWifi ? s.wifiName : "On");
         temperature.value.setText(Double.isNaN(s.temperature) ? "–" : String.format(Locale.getDefault(), "%.1f °C", s.temperature));
         model.value.setText(orDash(s.model));
         serial.value.setText(orDash(s.serial));
@@ -503,6 +431,7 @@ public class MainActivity extends Activity implements BleClient.Listener {
 
     private void outlet(OutletSwitch o, int id, int watts) {
         o.setEnabled(ble.station.hasSwitches);
+        o.setAlpha(ble.station.hasSwitches ? 1 : 0.5f);
         o.set(ble.shown(Protocol.SET_SWITCH, id) == 1, ble.isPending(Protocol.SET_SWITCH, id), watts);
     }
 }

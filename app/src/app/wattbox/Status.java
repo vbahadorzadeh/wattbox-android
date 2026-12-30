@@ -12,6 +12,7 @@ final class Status {
     static String battery(Station s) {
         if (!s.hasBattery || !s.hasSystem) return "Reading status";
         boolean charging = s.inWatts > s.outWatts;
+        if (charging && s.soc >= 100) return "Full";
         int minutes = s.estimateMinutes();
         if (minutes > 0) return "About " + hoursMinutes(minutes) + (charging ? " until full" : " left");
         if (charging) return "Charging";

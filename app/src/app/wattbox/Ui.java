@@ -4,7 +4,6 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.*;
-import android.util.TypedValue;
 import android.view.*;
 import android.widget.*;
 
@@ -13,9 +12,6 @@ final class Ui {
     private Ui() {}
 
     static int dp(Context c, float v) { return Math.round(v * c.getResources().getDisplayMetrics().density); }
-    static float sp(Context c, float v) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, c.getResources().getDisplayMetrics());
-    }
 
     static GradientDrawable box(Context c, int color, float radius) {
         GradientDrawable d = new GradientDrawable();

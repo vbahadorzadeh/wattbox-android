@@ -1,5 +1,7 @@
 # Infinity 1000 Bluetooth protocol
 
+Wattbox uses only the parts that matter on the Infinity 1000. The rest is kept here for reference.
+
 Worked out from MyEnergy 1.8.9 (`com.megmeet.MyEnergy`). "Seen" means confirmed on a real MGI032GR1HEU.
 
 ## Connection
