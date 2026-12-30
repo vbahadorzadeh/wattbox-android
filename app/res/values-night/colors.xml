@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="sky">#1F4870</color><color name="ground">#0C1926</color><color name="surface">#1B3042</color><color name="well">#2F4A5F</color>
+    <color name="ink">#EAF3F8</color><color name="muted">#A9BDCA</color>
+    <color name="charge">#9BE45A</color><color name="load">#FFB84D</color><color name="onAccent">#10202B</color>
+    <color name="alert">#FFB4AB</color>
+</resources>

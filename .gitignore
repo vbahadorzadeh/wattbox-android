@@ -1,0 +1,5 @@
+build/
+*.keystore
+*.password
+*.idsig
+.DS_Store
